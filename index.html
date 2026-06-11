@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Neural Particle Field</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #000; overflow: hidden; font-family: 'Segoe UI', system-ui, sans-serif; }
+        #canvas-container { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        canvas { display: block; }
+        #webcam-video { position: fixed; bottom: 20px; right: 20px; width: 200px; height: 150px; border-radius: 10px; border: 1px solid rgba(0,255,200,0.2); opacity: 0.5; z-index: 10; transform: scaleX(-1); object-fit: cover; }
+        #loading-screen { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 1000; transition: opacity 1.5s ease; }
+        .loading-text { color: #00e5c0; font-size: 14px; letter-spacing: 6px; text-transform: uppercase; margin-bottom: 30px; }
+        .loading-bar-wrap { width: 280px; height: 2px; background: rgba(0,255,200,0.1); border-radius: 1px; overflow: hidden; }
+        .loading-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #00e5c0, #00a8ff); animation: loadProgress 4s ease-out forwards; }
+        @keyframes loadProgress { 0% { width: 0%; } 100% { width: 100%; } }
+        #error-msg { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #ff5555; font-size: 14px; text-align: center; z-index: 1001; display: none; background: rgba(0,0,0,0.9); padding: 25px 40px; border-radius: 8px; border: 1px solid rgba(255,85,85,0.3); }
+        .ui-overlay { position: fixed; top: 20px; left: 20px; z-index: 10; pointer-events: none; }
+        .ui-text { color: rgba(0,230,200,0.35); font-size: 10px; letter-spacing: 3px; text-transform: uppercase; line-height: 2.2; }
+        .hand-cursor { position: fixed; width: 50px; height: 50px; border: 1.5px solid rgba(0,230,200,0.5); border-radius: 50%; pointer-events: none; z-index: 5; transform: translate(-50%, -50%); transition: all 0.08s ease-out; box-shadow: 0 0 25px rgba(0,230,200,0.15), inset 0 0 15px rgba(0,230,200,0.05); }
+        .hand-cursor.active { border-color: rgba(255,120,50,0.7); box-shadow: 0 0 35px rgba(255,120,50,0.3), inset 0 0 20px rgba(255,120,50,0.1); }
+        .hand-cursor::after { content: ''; position: absolute; top: 50%; left: 50%; width: 6px; height: 6px; background: #00e5c0; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 12px #00e5c0; }
+        .hand-cursor.active::after { background: #ff7832; box-shadow: 0 0 15px #ff7832; }
+        #fps { position: fixed; top: 20px; right: 240px; color: rgba(0,230,200,0.25); font-size: 11px; font-family: monospace; z-index: 10; }
+    </style>
+</head>
+<body>
+    <div id="loading-screen">
+        <div class="loading-text">Initializing Neural Field</div>
+        <div class="loading-bar-wrap"><div class="loading-bar"></div></div>
+    </div>
+    <div id="error-msg">
+        <div>Camera access required for hand tracking</div>
+        <div style="font-size:11px;margin-top:8px;color:#888;">Allow camera permissions and refresh</div>
+    </div>
+    <div id="canvas-container"><canvas id="main-canvas"></canvas></div>
+    <video id="webcam-video" autoplay playsinline muted></video>
+    <div class="ui-overlay">
+        <div class="ui-text">
+            <div>NEURAL PARTICLE FIELD</div>
+            <div>Hand Tracking Active</div>
+            <div>Move hand to interact</div>
+            <div>Pinch = Attract · Open = Explode</div>
+        </div>
+    </div>
+    <div id="fps">60 FPS</div>
+    <div class="hand-cursor" id="hand-cursor"></div>
+
+    <script type="importmap">
+    { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        const CONFIG = {
+            PARTICLE_COUNT: 200000, PARTICLE_SIZE: 0.12, INTERACTION_RADIUS: 5.0,
+            ATTRACTION_FORCE: 1.2, REPULSION_FORCE: 4.0, DAMPING: 0.94,
+            RETURN_FORCE: 0.015, BLOOM_STRENGTH: 2.0, BLOOM_RADIUS: 0.6,
+            BLOOM_THRESHOLD: 0.05, HAND_SMOOTHING: 0.12, WEBCAM_W: 640, WEBCAM_H: 480
+        };
+
+        let scene, camera, renderer, composer, particleSystem, particleGeometry, particleMaterial;
+        let positions, velocities, originalPositions, colors, sizes;
+        let time = 0, handPos = new THREE.Vector3(999,999,999), handActive = false, handOpenness = 0;
+        let smoothHand = new THREE.Vector3(999,999,999), mousePos = new THREE.Vector2(0,0);
+        let lastFrameTime = performance.now(), frameCount = 0, lastFpsTime = performance.now();
+        let videoElement, canvasElement, canvasCtx, isWebcamReady = false;
+
+        const vertShader = `
+            attribute float size; attribute vec3 customColor;
+            varying vec3 vColor; varying float vGlow;
+            uniform float uTime; uniform vec3 uHandPos; uniform float uHandActive; uniform float uHandOpen;
+            void main() {
+                vColor = customColor;
+                vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+                float d = length(position - uHandPos);
+                float influence = smoothstep(6.0, 0.0, d) * uHandActive;
+                float szMul = 1.0 + influence * (2.0 + uHandOpen * 3.0);
+                float depthFade = 1.0 - smoothstep(15.0, 55.0, -mvPos.z);
+                float glow = 0.3 + influence * 0.7;
+                vGlow = glow * depthFade;
+                gl_PointSize = size * szMul * (350.0 / -mvPos.z);
+                gl_Position = projectionMatrix * mvPos;
+            }`;
+
+        const fragShader = `
+            varying vec3 vColor; varying float vGlow;
+            void main() {
+                vec2 c = gl_PointCoord - vec2(0.5);
+                float d = length(c);
+                if (d > 0.5) discard;
+                float g = 1.0 - smoothstep(0.0, 0.5, d);
+                g = pow(g, 1.3);
+                vec3 col = vColor * (0.8 + g * 3.0);
+                float a = g * vGlow;
+                gl_FragColor = vec4(col, a);
+            }`;
+
+        function init() {
+            const canvas = document.getElementById('main-canvas');
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000510, 0.012);
+            camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 18, 28); camera.lookAt(0, 0, 0);
+            renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+            renderer.setClearColor(0x000208, 1);
+            composer = new EffectComposer(renderer);
+            composer.addPass(new RenderPass(scene, camera));
+            composer.addPass(new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), CONFIG.BLOOM_STRENGTH, CONFIG.BLOOM_RADIUS, CONFIG.BLOOM_THRESHOLD));
+            createParticles();
+            scene.add(new THREE.AmbientLight(0x001520, 0.6));
+            const pl1 = new THREE.PointLight(0x00e5c0, 1.5, 80); pl1.position.set(0, 8, 5); scene.add(pl1);
+            const pl2 = new THREE.PointLight(0x0088aa, 1.0, 80); pl2.position.set(0, -5, -5); scene.add(pl2);
+            window.addEventListener('resize', onResize);
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('touchmove', onTouchMove, { passive: false });
+            initWebcam();
+            animate();
+        }
+
+        function createParticles() {
+            const count = CONFIG.PARTICLE_COUNT;
+            positions = new Float32Array(count * 3);
+            velocities = new Float32Array(count * 3);
+            originalPositions = new Float32Array(count * 3);
+            colors = new Float32Array(count * 3);
+            sizes = new Float32Array(count);
+            const cCore = new THREE.Color(0x00ffe0), cMid = new THREE.Color(0x00a8c0), cOuter = new THREE.Color(0x004060), cWarm = new THREE.Color(0x00cc88), tmp = new THREE.Color();
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const rNorm = Math.pow(Math.random(), 0.6);
+                const radius = rNorm * 22;
+                const thickness = 0.3 + (1.0 - rNorm) * 3.5 + Math.random() * 0.5;
+                const y = (Math.random() - 0.5) * thickness;
+                const armOffset = Math.sin(angle * 2 + radius * 0.3) * radius * 0.15;
+                const finalRadius = radius + armOffset;
+                const x = finalRadius * Math.cos(angle);
+                const z = finalRadius * Math.sin(angle);
+                positions[i*3] = x; positions[i*3+1] = y; positions[i*3+2] = z;
+                originalPositions[i*3] = x; originalPositions[i*3+1] = y; originalPositions[i*3+2] = z;
+                velocities[i*3] = 0; velocities[i*3+1] = 0; velocities[i*3+2] = 0;
+                const colorT = rNorm;
+                if (colorT < 0.3) tmp.lerpColors(cCore, cWarm, colorT / 0.3);
+                else if (colorT < 0.7) tmp.lerpColors(cWarm, cMid, (colorT - 0.3) / 0.4);
+                else tmp.lerpColors(cMid, cOuter, (colorT - 0.7) / 0.3);
+                tmp.r += (Math.random() - 0.5) * 0.05; tmp.g += (Math.random() - 0.5) * 0.05; tmp.b += (Math.random() - 0.5) * 0.05;
+                colors[i*3] = Math.max(0, tmp.r); colors[i*3+1] = Math.max(0, tmp.g); colors[i*3+2] = Math.max(0, tmp.b);
+                const armFactor = Math.abs(Math.sin(angle * 2 + radius * 0.3));
+                sizes[i] = CONFIG.PARTICLE_SIZE * (0.4 + armFactor * 0.6 + Math.random() * 0.3);
+            }
+            particleGeometry = new THREE.BufferGeometry();
+            particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            particleGeometry.setAttribute('customColor', new THREE.BufferAttribute(colors, 3));
+            particleGeometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+            particleMaterial = new THREE.ShaderMaterial({
+                uniforms: { uTime: { value: 0 }, uHandPos: { value: new THREE.Vector3(999,999,999) }, uHandActive: { value: 0 }, uHandOpen: { value: 0 } },
+                vertexShader: vertShader, fragmentShader: fragShader, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+            });
+            particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(particleSystem);
+        }
+
+        async function initWebcam() {
+            videoElement = document.getElementById('webcam-video');
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: CONFIG.WEBCAM_W }, height: { ideal: CONFIG.WEBCAM_H }, facingMode: 'user' } });
+                videoElement.srcObject = stream;
+                videoElement.onloadedmetadata = () => {
+                    isWebcamReady = true; videoElement.play();
+                    canvasElement = document.createElement('canvas');
+                    canvasElement.width = CONFIG.WEBCAM_W; canvasElement.height = CONFIG.WEBCAM_H;
+                    canvasCtx = canvasElement.getContext('2d', { willReadFrequently: true });
+                    setTimeout(() => { const ls = document.getElementById('loading-screen'); ls.style.opacity = '0'; setTimeout(() => ls.style.display = 'none', 1500); }, 2500);
+                };
+            } catch (err) {
+                document.getElementById('error-msg').style.display = 'block';
+                setTimeout(() => { const ls = document.getElementById('loading-screen'); ls.style.opacity = '0'; setTimeout(() => ls.style.display = 'none', 1500); }, 1500);
+            }
+        }
+
+        function processHand() {
+            if (!isWebcamReady || !canvasCtx) return;
+            canvasCtx.drawImage(videoElement, 0, 0, CONFIG.WEBCAM_W, CONFIG.WEBCAM_H);
+            const imgData = canvasCtx.getImageData(0, 0, CONFIG.WEBCAM_W, CONFIG.WEBCAM_H);
+            const data = imgData.data;
+            let sumX = 0, sumY = 0, count = 0, minX = CONFIG.WEBCAM_W, maxX = 0, minY = CONFIG.WEBCAM_H, maxY = 0;
+            const step = 3;
+            for (let y = 0; y < CONFIG.WEBCAM_H; y += step) {
+                for (let x = 0; x < CONFIG.WEBCAM_W; x += step) {
+                    const idx = (y * CONFIG.WEBCAM_W + x) * 4;
+                    const r = data[idx], g = data[idx+1], b = data[idx+2];
+                    const cr = 0.5*r - 0.419*g - 0.081*b + 128;
+                    const cb = -0.169*r - 0.331*g + 0.5*b + 128;
+                    if (cr > 135 && cr < 175 && cb > 95 && cb < 135 && r > g && r > b && r > 80) {
+                        sumX += x; sumY += y; count++;
+                        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                        minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+                    }
+                }
+            }
+            const cursor = document.getElementById('hand-cursor');
+            if (count > 80) {
+                const avgX = sumX / count, avgY = sumY / count;
+                const blobArea = (maxX - minX) * (maxY - minY);
+                const openness = Math.min(blobArea / 25000, 1.0);
+                const worldX = ((CONFIG.WEBCAM_W - avgX) / CONFIG.WEBCAM_W - 0.5) * 50;
+                const worldZ = ((avgY / CONFIG.WEBCAM_H) - 0.5) * 35;
+                handPos.set(worldX, 0, worldZ); handOpenness = openness; handActive = true;
+                cursor.style.left = (window.innerWidth - (avgX/CONFIG.WEBCAM_W)*window.innerWidth) + 'px';
+                cursor.style.top = (avgY/CONFIG.WEBCAM_H)*window.innerHeight + 'px';
+                cursor.classList.add('active');
+            } else { handActive = false; handOpenness = 0; cursor.classList.remove('active'); }
+        }
+
+        function updateParticles(dt) {
+            const pos = particleGeometry.attributes.position.array;
+            const count = CONFIG.PARTICLE_COUNT;
+            smoothHand.lerp(handPos, CONFIG.HAND_SMOOTHING);
+            particleMaterial.uniforms.uTime.value = time;
+            particleMaterial.uniforms.uHandPos.value.copy(smoothHand);
+            particleMaterial.uniforms.uHandActive.value = handActive ? 1.0 : 0.0;
+            particleMaterial.uniforms.uHandOpen.value = handOpenness;
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                let px = pos[i3], py = pos[i3+1], pz = pos[i3+2];
+                let vx = velocities[i3], vy = velocities[i3+1], vz = velocities[i3+2];
+                if (handActive) {
+                    const dx = smoothHand.x - px, dy = smoothHand.y - py, dz = smoothHand.z - pz;
+                    const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+                    if (dist < CONFIG.INTERACTION_RADIUS && dist > 0.1) {
+                        const f = 1.0 - dist / CONFIG.INTERACTION_RADIUS;
+                        if (handOpenness > 0.55) {
+                            const rf = CONFIG.REPULSION_FORCE * f * f * f;
+                            vx -= (dx/dist) * rf * dt; vy -= (dy/dist) * rf * dt; vz -= (dz/dist) * rf * dt;
+                        } else {
+                            const af = CONFIG.ATTRACTION_FORCE * f * f;
+                            vx += (dx/dist) * af * dt; vy += (dy/dist) * af * dt; vz += (dz/dist) * af * dt;
+                        }
+                    }
+                }
+                vx += (originalPositions[i3] - px) * CONFIG.RETURN_FORCE * dt;
+                vy += (originalPositions[i3+1] - py) * CONFIG.RETURN_FORCE * dt;
+                vz += (originalPositions[i3+2] - pz) * CONFIG.RETURN_FORCE * dt;
+                const ns = 0.0008;
+                vx += Math.sin(time*0.4 + px*ns) * 0.008 * dt;
+                vy += Math.cos(time*0.3 + py*ns) * 0.005 * dt;
+                vz += Math.sin(time*0.5 + pz*ns) * 0.008 * dt;
+                vx *= CONFIG.DAMPING; vy *= CONFIG.DAMPING; vz *= CONFIG.DAMPING;
+                px += vx; py += vy; pz += vz;
+                pos[i3] = px; pos[i3+1] = py; pos[i3+2] = pz;
+                velocities[i3] = vx; velocities[i3+1] = vy; velocities[i3+2] = vz;
+            }
+            particleGeometry.attributes.position.needsUpdate = true;
+        }
+
+        function updateCamera(dt) {
+            const targetX = mousePos.x * 3, targetZ = 28 + mousePos.y * 2;
+            camera.position.x += (targetX - camera.position.x) * 0.03;
+            camera.position.z += (targetZ - camera.position.z) * 0.03;
+            camera.position.y = 18 + Math.sin(time * 0.15) * 1.5;
+            camera.lookAt(0, 0, 0);
+            scene.children.forEach(child => {
+                if (child.isPointLight) {
+                    child.position.x = Math.sin(time * 0.4 + child.id) * 12;
+                    child.position.z = Math.cos(time * 0.3 + child.id) * 12;
+                    if (handActive) child.intensity = 1.5 + handOpenness * 2;
+                }
+            });
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const now = performance.now();
+            const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+            lastFrameTime = now; time += dt;
+            processHand(); updateParticles(dt * 60); updateCamera(dt);
+            composer.render();
+            frameCount++;
+            if (now - lastFpsTime >= 1000) {
+                document.getElementById('fps').textContent = Math.round(frameCount * 1000 / (now - lastFpsTime)) + ' FPS';
+                frameCount = 0; lastFpsTime = now;
+            }
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function onMouseMove(e) {
+            mousePos.x = (e.clientX / window.innerWidth - 0.5) * 2;
+            mousePos.y = -(e.clientY / window.innerHeight - 0.5) * 2;
+            if (!handActive) {
+                handPos.set(mousePos.x * 25, 0, mousePos.y * 18);
+                handActive = true; handOpenness = 0.3;
+                const c = document.getElementById('hand-cursor');
+                c.style.left = e.clientX + 'px'; c.style.top = e.clientY + 'px'; c.classList.add('active');
+                clearTimeout(window._mt);
+                window._mt = setTimeout(() => { handActive = false; c.classList.remove('active'); }, 120);
+            }
+        }
+
+        function onTouchMove(e) { e.preventDefault(); const t = e.touches[0]; onMouseMove({ clientX: t.clientX, clientY: t.clientY }); }
+
+        init();
+    </script>
+</body>
+</html>
